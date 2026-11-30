@@ -28,6 +28,8 @@
 #include "logger.h"
 #include "crypto.h"
 
+#define HAP_FRAME_MAX 1024
+
 struct http_connection_s {
     int connected;
 
@@ -37,6 +39,9 @@ struct http_connection_s {
     http_request_t *request;
 
     chacha_ctx_t *chacha_ctx;
+    /* HAP frame being received: 2-byte LE length (at most 1024, also the AAD), sealed bytes, tag */
+    unsigned char frame[2 + HAP_FRAME_MAX + 16];
+    int frame_len;
 };
 typedef struct http_connection_s http_connection_t;
 
@@ -154,6 +159,7 @@ httpd_remove_connection(httpd_t *httpd, http_connection_t *connection)
         free(connection->chacha_ctx);
         connection->chacha_ctx = NULL;
     }
+    connection->frame_len = 0;
     httpd->open_connections--;
 }
 
@@ -355,31 +361,47 @@ httpd_thread(void *arg)
             }
 
             if (connection->chacha_ctx) {
-                unsigned char * buf = buffer;
-                uint16_t block_len = ret - 18;
-                int expected_payload_len = 2 + block_len + 16;
-                if (ret < expected_payload_len) {
-                    logger_log(httpd->logger, LOGGER_INFO, "Incomplete payload, waiting for more data");
+                /* Frames may arrive split across reads, or several in one read */
+                unsigned char *src = (unsigned char *) buffer;
+                int left = ret;
+                int failed = 0;
+                while (left > 0 && !failed) {
+                    int need = 2;
+                    if (connection->frame_len >= 2) {
+                        need += (connection->frame[0] | (connection->frame[1] << 8)) + 16;
+                    }
+                    int take = need - connection->frame_len;
+                    if (take > left) take = left;
+                    memcpy(connection->frame + connection->frame_len, src, take);
+                    connection->frame_len += take;
+                    src += take;
+                    left -= take;
+                    if (connection->frame_len < 2) continue;
+                    int n = connection->frame[0] | (connection->frame[1] << 8);
+                    if (n > HAP_FRAME_MAX) {
+                        logger_log(httpd->logger, LOGGER_ERR, "encrypted frame too long: %d", n);
+                        failed = 1;
+                        break;
+                    }
+                    if (connection->frame_len < 2 + n + 16) continue;
+                    unsigned char plain[HAP_FRAME_MAX];
+                    if (decrypt_chacha(plain, connection->frame + 2, n, connection->chacha_ctx,
+                                       connection->frame, 2, connection->frame + 2 + n, 16) != 0) {
+                        logger_log(httpd->logger, LOGGER_ERR, "failed to decrypt packet");
+                        failed = 1;
+                        break;
+                    }
+                    connection->frame_len = 0;
+                    http_request_add_data(connection->request, (const char *) plain, n);
+                }
+                if (failed) {
+                    httpd_remove_connection(httpd, connection);
                     continue;
-                } else if (ret > expected_payload_len) {
-                    logger_log(httpd->logger, LOGGER_INFO, "Received multiple packets");
                 }
-                int encrypted_len = block_len;
-                unsigned char tag[16];
-                memcpy(tag, buf + block_len + 2, 16);
-                unsigned char * result = malloc(encrypted_len);
-                uint16_t header;
-                memcpy(&header, buf, 2);
-
-                if (decrypt_chacha(result, buf + 2, block_len, connection->chacha_ctx, buf, 2, tag, 16) != 0) {
-                    logger_log(httpd->logger, LOGGER_ERR, "failed to decrypt packet");
-                }
-                memcpy(buffer, result, encrypted_len);
-                ret = encrypted_len;
-            } 
-
-            /* Parse HTTP request from data read from connection */
-            http_request_add_data(connection->request, buffer, ret);
+            } else {
+                /* Parse HTTP request from data read from connection */
+                http_request_add_data(connection->request, buffer, ret);
+            }
             if (http_request_has_error(connection->request)) {
                 logger_log(httpd->logger, LOGGER_ERR, "httpd error in parsing: %s", http_request_get_error_name(connection->request));
                 httpd_remove_connection(httpd, connection);
@@ -413,19 +435,26 @@ httpd_thread(void *arg)
                     int written;
                     int ret;
 
+                    unsigned char *sealed = NULL;
+
                     /* Get response data and datalen */
                     data = http_response_get_data(response, &datalen);
 
                     if (connection->chacha_ctx && !chacha_ctx) { // Check that encryption is valid, but that it was not set up on this frame (as this frame shouldn't be encrypted as it will be the final /pair-setup)
-                        unsigned char auth_tag[16];
-                        int total_packet_len = 2 + datalen + 16;
-                        unsigned char * encrypted = malloc(total_packet_len); // 2 bytes for payload size; datalen = payload; 16 bytes for authTag
-                        memcpy(encrypted, &datalen, 2);
-
-                        encrypt_chacha(encrypted + 2, data, datalen, connection->chacha_ctx, encrypted, 2, auth_tag, 16);
-                        memcpy(encrypted + 2 + datalen, auth_tag, 16);
-                        data = encrypted;
+                        int frames = (datalen + HAP_FRAME_MAX - 1) / HAP_FRAME_MAX;
+                        int total_packet_len = datalen + frames * (2 + 16);
+                        unsigned char *encrypted = malloc(total_packet_len);
+                        unsigned char *out = encrypted;
+                        for (int off = 0; off < datalen; off += HAP_FRAME_MAX) {
+                            int n = (datalen - off > HAP_FRAME_MAX) ? HAP_FRAME_MAX : datalen - off;
+                            out[0] = n & 0xff;
+                            out[1] = n >> 8;
+                            encrypt_chacha(out + 2, (const uint8_t *) data + off, n, connection->chacha_ctx, out, 2, out + 2 + n, 16);
+                            out += 2 + n + 16;
+                        }
+                        data = (const char *) encrypted;
                         datalen = total_packet_len;
+                        sealed = encrypted;
                     }
 
                     written = 0;
@@ -437,6 +466,7 @@ httpd_thread(void *arg)
                         }
                         written += ret;
                     }
+                    free(sealed);
 
                     if (http_response_get_disconnect(response)) {
                         logger_log(httpd->logger, LOGGER_INFO, "Disconnecting on software request");

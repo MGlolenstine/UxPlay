@@ -25,6 +25,10 @@
 #include <plist/plist.h>
 #include "http_request.h"
 #include "crypto.h"
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #define AUDIO_SAMPLE_RATE 44100   /* all supported AirPlay audio format use this sample rate */
 #define SECOND_IN_USECS 1000000
 
@@ -465,6 +469,7 @@ raop_handler_pairsetup(raop_conn_t *conn,
                 memcpy(&res_data2[5], proof, 0x40);
 
                 http_request_begin_encryption(request, ctx);
+                conn->homekit = true;
 
                 break;
         }
@@ -599,6 +604,261 @@ raop_handler_options(raop_conn_t *conn,
                      char **response_data, int *response_datalen)
 {
     http_response_add_header(response, "Public", "SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER");
+}
+
+/* AirPlay 2 URL playback (stream type 130), as PixelCast's URL casting sends it: the sender
+ * connects to the SETUP eventPort, and the receiver sends events and replies to its /command
+ * requests there, as RTSP POST /command requests in HAP frames (Events-Salt keys). */
+
+#define EVENT_FRAME_MAX 1024
+
+static THREAD_RETVAL
+event_channel_thread(void *arg)
+{
+    raop_conn_t *conn = (raop_conn_t *) arg;
+    struct pollfd pfd = { .fd = conn->event_listen_fd, .events = POLLIN };
+    int fd = -1;
+    if (poll(&pfd, 1, 10000) > 0) {
+        fd = accept(conn->event_listen_fd, NULL, NULL);
+    }
+    MUTEX_LOCK(conn->event_mutex);
+    closesocket(conn->event_listen_fd);
+    conn->event_listen_fd = -1;
+    if (conn->event_stop && fd >= 0) {
+        closesocket(fd);
+        fd = -1;
+    }
+    conn->event_fd = fd;
+    MUTEX_UNLOCK(conn->event_mutex);
+    if (fd < 0) {
+        logger_log(conn->raop->logger, LOGGER_DEBUG, "event channel: client did not connect");
+        return 0;
+    }
+    logger_log(conn->raop->logger, LOGGER_DEBUG, "event channel connected");
+    /* The client only answers our requests with empty 200s: discard them */
+    unsigned char buf[4096];
+    while (recv(fd, buf, sizeof(buf), 0) > 0) {}
+    MUTEX_LOCK(conn->event_mutex);
+    closesocket(conn->event_fd);
+    conn->event_fd = -1;
+    MUTEX_UNLOCK(conn->event_mutex);
+    logger_log(conn->raop->logger, LOGGER_DEBUG, "event channel closed");
+    return 0;
+}
+
+/* Listens on the event port and returns it, or 0 when there is no event channel */
+static unsigned short
+event_channel_start(raop_conn_t *conn)
+{
+    if (!conn->homekit || conn->event_ctx) {
+        return 0;
+    }
+    unsigned short port = conn->raop->event_lport;
+    int fd = netutils_init_socket(&port, conn->remotelen != 4, 0);
+    if (fd < 0 || listen(fd, 1) < 0) {
+        logger_log(conn->raop->logger, LOGGER_ERR, "event channel: cannot listen on TCP port %u", port);
+        if (fd >= 0) closesocket(fd);
+        return 0;
+    }
+    unsigned char *session_key;
+    pairing_session_get_session_key(conn->session, &session_key);
+    conn->event_ctx = malloc(sizeof(chacha_ctx_t));
+    chacha_setup_keys(conn->event_ctx, session_key, "Events-Salt", "Events-Read-Encryption-Key",
+                      "Events-Salt", "Events-Write-Encryption-Key");
+    conn->event_listen_fd = fd;
+    THREAD_CREATE(conn->event_thread, event_channel_thread, conn);
+    return port;
+}
+
+static void
+event_channel_stop(raop_conn_t *conn)
+{
+    if (!conn->event_ctx) {
+        return;
+    }
+    MUTEX_LOCK(conn->event_mutex);
+    conn->event_stop = true;
+    if (conn->event_listen_fd >= 0) shutdown(conn->event_listen_fd, SHUT_RDWR);
+    if (conn->event_fd >= 0) shutdown(conn->event_fd, SHUT_RDWR);
+    MUTEX_UNLOCK(conn->event_mutex);
+    if (conn->event_thread) {
+        THREAD_JOIN(conn->event_thread);
+    }
+    free(conn->event_ctx);
+    conn->event_ctx = NULL;
+}
+
+/* Sends payload to the client as an event, wrapped in {params: {data: <bplist>}} */
+static void
+event_channel_send(raop_conn_t *conn, plist_t payload)
+{
+    char *inner = NULL, *body = NULL;
+    uint32_t inner_len = 0, body_len = 0;
+    plist_to_bin(payload, &inner, &inner_len);
+    plist_t outer = plist_new_dict();
+    plist_t params = plist_new_dict();
+    plist_dict_set_item(params, "data", plist_new_data(inner, inner_len));
+    plist_dict_set_item(outer, "params", params);
+    plist_to_bin(outer, &body, &body_len);
+    plist_free(outer);
+    free(inner);
+
+    MUTEX_LOCK(conn->event_mutex);
+    if (conn->event_fd >= 0) {
+        char head[160];
+        int head_len = snprintf(head, sizeof(head), "POST /command RTSP/1.0\r\nCSeq: %u\r\n"
+                                "Content-Type: application/x-apple-binary-plist\r\nContent-Length: %u\r\n\r\n",
+                                conn->event_cseq++, body_len);
+        int len = head_len + body_len;
+        unsigned char *msg = malloc(len);
+        memcpy(msg, head, head_len);
+        memcpy(msg + head_len, body, body_len);
+        for (int off = 0; off < len; ) {
+            uint16_t n = (len - off > EVENT_FRAME_MAX) ? EVENT_FRAME_MAX : len - off;
+            unsigned char frame[2 + EVENT_FRAME_MAX + 16];
+            frame[0] = n & 0xff;
+            frame[1] = n >> 8;
+            encrypt_chacha(frame + 2, msg + off, n, conn->event_ctx, frame, 2, frame + 2 + n, 16);
+            if (send(conn->event_fd, frame, 2 + n + 16, MSG_NOSIGNAL) != 2 + n + 16) {
+                logger_log(conn->raop->logger, LOGGER_ERR, "event channel: send failed");
+                break;
+            }
+            off += n;
+        }
+        free(msg);
+    } else {
+        logger_log(conn->raop->logger, LOGGER_ERR, "event channel: no client connected, event dropped");
+    }
+    MUTEX_UNLOCK(conn->event_mutex);
+    free(body);
+}
+
+static plist_t
+item_dict(const char *uuid)
+{
+    plist_t item = plist_new_dict();
+    plist_dict_set_item(item, "uuid", plist_new_string(uuid ? uuid : ""));
+    return item;
+}
+
+/* Opens url in the desktop's default application for its type (xdg-mime), else with xdg-open */
+static void
+open_media_url(const char *url, const char *media_type)
+{
+    char ext[8] = "";
+    const char *end = url + strcspn(url, "?#");
+    const char *dot = end;
+    while (dot > url && *(dot - 1) != '.' && *(dot - 1) != '/') dot--;
+    if (dot > url && *(dot - 1) == '.' && end - dot < (int) sizeof(ext)) {
+        for (int i = 0; dot + i < end; i++) ext[i] = tolower((unsigned char) dot[i]);
+    }
+    const char *mime = "video/mp4";
+    if (!strcmp(ext, "jpg") || !strcmp(ext, "jpeg")) mime = "image/jpeg";
+    else if (!strcmp(ext, "png")) mime = "image/png";
+    else if (!strcmp(ext, "gif")) mime = "image/gif";
+    else if (!strcmp(ext, "webp")) mime = "image/webp";
+    else if (!strcmp(ext, "heic")) mime = "image/heic";
+    else if (!strcmp(ext, "m3u8") || (media_type && !strcmp(media_type, "streaming"))) mime = "application/vnd.apple.mpegurl";
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* double fork, so the viewer outlives this connection without becoming a zombie */
+        setsid();
+        if (fork() == 0) {
+            for (int fd = 3; fd < 1024; fd++) close(fd);
+            execlp("sh", "sh", "-c",
+                   "app=$(xdg-mime query default \"$1\"); "
+                   "if [ -n \"$app\" ] && gtk-launch \"$app\" \"$2\"; then exit 0; fi; exec xdg-open \"$2\"",
+                   "uxplay-open", mime, url, (char *) NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        waitpid(pid, NULL, 0);
+    }
+}
+
+static void
+raop_handler_command(raop_conn_t *conn,
+                     http_request_t *request, http_response_t *response,
+                     char **response_data, int *response_datalen)
+{
+    const char *data;
+    int data_len;
+    data = http_request_get_data(request, &data_len);
+    plist_t root = NULL, payload = NULL;
+    plist_from_bin(data, data_len, &root);
+    plist_t data_node = plist_dict_get_item(plist_dict_get_item(root, "params"), "data");
+    if (PLIST_IS_DATA(data_node)) {
+        char *inner = NULL;
+        uint64_t inner_len = 0;
+        plist_get_data_val(data_node, &inner, &inner_len);
+        plist_from_bin(inner, inner_len, &payload);
+        free(inner);
+    }
+    plist_free(root);
+    if (!PLIST_IS_DICT(payload)) {
+        logger_log(conn->raop->logger, LOGGER_ERR, "/command without a payload");
+        plist_free(payload);
+        return;
+    }
+    char *type = NULL, *kind = NULL;
+    plist_get_string_val(plist_dict_get_item(payload, "type"), &type);
+    plist_get_string_val(plist_dict_get_item(payload, "kind"), &kind);
+    logger_log(conn->raop->logger, LOGGER_DEBUG, "/command %s", type ? type : "?");
+
+    if (type && !strcmp(type, "insertPlayQueueItem")) {
+        plist_t item = plist_dict_get_item(payload, "item");
+        char *uuid = NULL, *url = NULL, *media_type = NULL;
+        plist_get_string_val(plist_dict_get_item(item, "uuid"), &uuid);
+        plist_get_string_val(plist_dict_get_item(item, "Content-Location"), &url);
+        plist_get_string_val(plist_dict_get_item(item, "mediaType"), &media_type);
+        if (url && (!strncasecmp(url, "http://", 7) || !strncasecmp(url, "https://", 8))) {
+            logger_log(conn->raop->logger, LOGGER_INFO, "Opening %s media from client in the default viewer",
+                       media_type ? media_type : "unknown");
+            open_media_url(url, media_type);
+            plist_t event = plist_new_dict();
+            plist_dict_set_item(event, "type", plist_new_string("notification"));
+            plist_dict_set_item(event, "name", plist_new_string("currentItemChanged"));
+            plist_dict_set_item(event, "item", item_dict(uuid));
+            event_channel_send(conn, event);
+            plist_free(event);
+            event = plist_new_dict();
+            plist_dict_set_item(event, "type", plist_new_string("playbackState"));
+            plist_dict_set_item(event, "name", plist_new_string("playing"));
+            plist_dict_set_item(event, "item", item_dict(uuid));
+            event_channel_send(conn, event);
+            plist_free(event);
+        } else {
+            logger_log(conn->raop->logger, LOGGER_ERR, "insertPlayQueueItem without an http(s) URL");
+            http_response_init(response, "RTSP/1.0", 400, "Bad Request");
+        }
+        free(uuid);
+        free(url);
+        free(media_type);
+    }
+
+    if (kind && !strcmp(kind, "request")) {
+        /* The external viewer is not controlled: answer as if it plays */
+        plist_t reply = plist_new_dict();
+        uint64_t message_id = 0;
+        plist_get_uint_val(plist_dict_get_item(payload, "messageID"), &message_id);
+        plist_dict_set_item(reply, "kind", plist_new_string("response"));
+        plist_dict_set_item(reply, "messageID", plist_new_uint(message_id));
+        plist_dict_set_item(reply, "type", plist_new_string(type ? type : ""));
+        if (type && !strcmp(type, "playbackInfo")) {
+            plist_t info = plist_new_dict();
+            plist_dict_set_item(info, "playbackState", plist_new_string("playing"));
+            plist_dict_set_item(info, "rate", plist_new_real(1.0));
+            plist_dict_set_item(reply, "info", info);
+        }
+        event_channel_send(conn, reply);
+        plist_free(reply);
+    }
+    free(type);
+    free(kind);
+    plist_free(payload);
 }
 
 static void
@@ -843,7 +1103,7 @@ raop_handler_setup(raop_conn_t *conn,
         printf("RAOP RTP MIRROR: %p", conn->raop_rtp_mirror);
 
         // plist_t res_event_port_node = plist_new_uint(conn->raop->port);
-        plist_t res_event_port_node = plist_new_uint(0);
+        plist_t res_event_port_node = plist_new_uint(event_channel_start(conn));
         plist_t res_timing_port_node = plist_new_uint(timing_lport);
         plist_dict_set_item(res_root_node, "timingPort", res_timing_port_node);
         plist_dict_set_item(res_root_node, "eventPort", res_event_port_node);
@@ -963,6 +1223,15 @@ raop_handler_setup(raop_conn_t *conn,
                     plist_dict_set_item(res_stream_node, "type", res_stream_type_node);
                     plist_array_append_item(res_streams_node, res_stream_node);
 
+                    break;
+                }
+
+                case 130: {
+                    // AirPlay 2 URL playback, driven by /command
+                    plist_t res_stream_node = plist_new_dict();
+                    plist_dict_set_item(res_stream_node, "streamID", plist_new_uint(1));
+                    plist_dict_set_item(res_stream_node, "type", plist_new_uint(130));
+                    plist_array_append_item(res_streams_node, res_stream_node);
                     break;
                 }
 

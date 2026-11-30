@@ -52,6 +52,7 @@ struct raop_s {
     unsigned short control_lport;
     unsigned short data_lport;
     unsigned short mirror_data_lport;  
+    unsigned short event_lport;
 
     /* configurable plist items: width, height, refreshRate, maxFPS, overscanned *
      * also clientFPSdata, which controls whether video stream info received     *
@@ -93,6 +94,16 @@ struct raop_conn_s {
     connection_type_t connection_type; 
 
     bool have_active_remote;
+
+    /* HomeKit (transient) pairing: AirPlay 2 URL playback event channel */
+    bool homekit;
+    int event_listen_fd;
+    int event_fd;
+    bool event_stop;
+    unsigned int event_cseq;
+    chacha_ctx_t *event_ctx;
+    mutex_handle_t event_mutex;
+    thread_handle_t event_thread;
 };
 typedef struct raop_conn_s raop_conn_t;
 
@@ -149,6 +160,9 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     conn->connection_type = CONNECTION_TYPE_UNKNOWN;
 
     conn->have_active_remote = false;
+    conn->event_listen_fd = -1;
+    conn->event_fd = -1;
+    MUTEX_CREATE(conn->event_mutex);
     
     if (raop->callbacks.conn_init) {
         raop->callbacks.conn_init(raop->callbacks.cls);
@@ -276,6 +290,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         handler = &raop_handler_set_parameter;
     } else if (!strcmp(method, "POST") && !strcmp(url, "/feedback")) {
         handler = &raop_handler_feedback;
+    } else if (!strcmp(method, "POST") && !strcmp(url, "/command")) {
+        handler = &raop_handler_command;
     } else if (!strcmp(method, "RECORD")) {
         handler = &raop_handler_record;
     } else if (!strcmp(method, "FLUSH")) {
@@ -343,6 +359,9 @@ conn_destroy(void *ptr) {
         conn->raop->callbacks.conn_destroy(conn->raop->callbacks.cls);
     }
 
+    event_channel_stop(conn);
+    MUTEX_DESTROY(conn->event_mutex);
+
     if (conn->raop_rtp) {
         /* This is done in case TEARDOWN was not called */
         raop_rtp_destroy(conn->raop_rtp);
@@ -401,6 +420,7 @@ raop_init(raop_callbacks_t *callbacks) {
     raop->control_lport = 0;
     raop->data_lport = 0;
     raop->mirror_data_lport = 0;
+    raop->event_lport = 0;
 
     /* initialize configurable plist parameters */
     raop->width = 1920;
@@ -553,10 +573,11 @@ raop_set_udp_ports(raop_t *raop, unsigned short udp[3]) {
 }
 
 void
-raop_set_tcp_ports(raop_t *raop, unsigned short tcp[2]) {
+raop_set_tcp_ports(raop_t *raop, unsigned short tcp[3]) {
     assert(raop);
     raop->mirror_data_lport = tcp[0];
     raop->port = tcp[1];
+    raop->event_lport = tcp[2];
 }
 
 unsigned short
